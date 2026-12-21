@@ -1,46 +1,45 @@
+import { timingSafeEqual } from 'node:crypto';
+
+function authorized(value, expected) {
+  if (typeof value !== 'string' || !expected) return false;
+  const actual = Buffer.from(value);
+  const secret = Buffer.from(expected);
+  return actual.length === secret.length && timingSafeEqual(actual, secret);
+}
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+  const merchantToken = process.env.BHARATPE_MERCHANT_TOKEN;
+  const serviceKey = process.env.GETXH_PROXY_KEY;
+  if (!merchantToken || !serviceKey) return res.status(503).json({ error: 'Proxy unavailable' });
+  if (!authorized(req.headers.authorization, 'Bearer ' + serviceKey)) {
+    return res.status(401).json({ error: 'Authentication required' });
   }
+  if (req.query.token) return res.status(400).json({ error: 'Unsupported query field' });
 
-  const token = req.headers['token'] || req.query.token;
-  if (!token) {
-    return res.status(400).json({ error: 'Token is required' });
-  }
-
-  const targetUrl = new URL('https://payments-tesseract.bharatpe.in/api/v1/merchant/transactions');
-
+  const target = new URL('https://payments-tesseract.bharatpe.in/api/v1/merchant/transactions');
   for (const [key, value] of Object.entries(req.query)) {
-    if (key !== 'token') {
-      targetUrl.searchParams.set(key, value);
+    if (!['page', 'size', 'startDate', 'endDate'].includes(key) ||
+        typeof value !== 'string' || !/^[0-9T:.+Z-]{1,35}$/.test(value)) {
+      return res.status(400).json({ error: 'Unsupported query field' });
     }
+    if (key === 'size' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100)) {
+      return res.status(400).json({ error: 'Invalid page size' });
+    }
+    target.searchParams.set(key, value);
   }
 
   try {
-    const bpRes = await fetch(targetUrl.toString(), {
-      method: 'GET',
-      headers: {
-        'token': token,
-        'accept': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-      }
+    const upstream = await fetch(target, {
+      headers: { token: merchantToken, accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000)
     });
-
-    const status = bpRes.status;
-    const contentType = bpRes.headers.get('content-type') || '';
-
-    if (contentType.includes('application/json')) {
-      const data = await bpRes.json();
-      return res.status(status).json(data);
-    } else {
-      const text = await bpRes.text();
-      return res.status(status).send(text);
-    }
-  } catch (err) {
-    return res.status(500).json({ error: 'Proxy error', message: err.message });
+    if (!upstream.ok) return res.status(502).json({ error: 'Payment provider unavailable' });
+    return res.json(await upstream.json());
+  } catch {
+    return res.status(502).json({ error: 'Payment provider unavailable' });
   }
 }
