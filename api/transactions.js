@@ -13,23 +13,29 @@ export default async function handler(req, res) {
 
   const merchantToken = process.env.BHARATPE_MERCHANT_TOKEN;
   const serviceKey = process.env.GETXH_PROXY_KEY;
-  if (!merchantToken || !serviceKey) return res.status(503).json({ error: 'Proxy unavailable' });
+  const merchantId = process.env.BHARATPE_MERCHANT_ID?.trim();
+  if (!merchantToken || !serviceKey || !merchantId || !/^\d+$/.test(merchantId)) {
+    return res.status(503).json({ error: 'Proxy unavailable' });
+  }
   if (!authorized(req.headers.authorization, 'Bearer ' + serviceKey)) {
     return res.status(401).json({ error: 'Authentication required' });
   }
-  if (req.query.token) return res.status(400).json({ error: 'Unsupported query field' });
+  // Keep the caller's four-field API separate from the provider's merchant API.
+  // The merchant account and payment type are fixed by the service.
+  const { page, size, startDate, endDate } = req.query;
+  const valid = (value, pattern) => typeof value === 'string' && pattern.test(value);
+  if (Object.keys(req.query).length !== 4 ||
+      !valid(page, /^\d{1,4}$/) || !valid(size, /^\d{1,3}$/) || +size < 1 || +size > 100 ||
+      !valid(startDate, /^\d{13}$/) || !valid(endDate, /^\d{13}$/) ||
+      +endDate <= +startDate || +endDate - +startDate > 86400000) {
+    return res.status(400).json({ error: 'Invalid transaction query' });
+  }
 
   const target = new URL('https://payments-tesseract.bharatpe.in/api/v1/merchant/transactions');
-  for (const [key, value] of Object.entries(req.query)) {
-    if (!['page', 'size', 'startDate', 'endDate'].includes(key) ||
-        typeof value !== 'string' || !/^[0-9T:.+Z-]{1,35}$/.test(value)) {
-      return res.status(400).json({ error: 'Unsupported query field' });
-    }
-    if (key === 'size' && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100)) {
-      return res.status(400).json({ error: 'Invalid page size' });
-    }
-    target.searchParams.set(key, value);
-  }
+  target.search = new URLSearchParams({
+    module: 'PAYMENT_QR', merchantId, sDate: startDate, eDate: endDate,
+    pageSize: size, pageCount: page, isFromOtDashboard: '1'
+  }).toString();
 
   try {
     const upstream = await fetch(target, {
@@ -38,7 +44,11 @@ export default async function handler(req, res) {
       signal: AbortSignal.timeout(10000)
     });
     if (!upstream.ok) return res.status(502).json({ error: 'Payment provider unavailable' });
-    return res.json(await upstream.json());
+    const body = await upstream.json();
+    if (body?.status !== true || !Array.isArray(body.data?.transactions)) {
+      return res.status(502).json({ error: 'Invalid payment provider response' });
+    }
+    return res.json({ status: true, data: { transactions: body.data.transactions } });
   } catch {
     return res.status(502).json({ error: 'Payment provider unavailable' });
   }
