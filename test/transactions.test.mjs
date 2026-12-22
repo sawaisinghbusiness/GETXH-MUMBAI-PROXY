@@ -61,3 +61,24 @@ for (const [name, response] of [
   assert.equal(result.code, 502);
   assert(!result.data.data);
 });
+
+const inspect = { headers: { ...headers, 'x-getxh-inspect': 'references' } };
+test('preview scans metadata and receipts separately without leaking raw fields', async t => {
+  process.env.VERCEL_ENV = 'preview';
+  const response = Response.json({ status: true, data: { transactions: [receipt],
+    extra: [{ merchantOrderId: 'private', privateKey: 'GETXHABCDEF' }] } });
+  const result = await request(t, inspect, response);
+  assert.deepEqual(result.data, { count: 1,
+    receipts: { checkout: true, note: false, fields: ['txnRef'] },
+    outsideReceipts: { checkout: false, note: true, fields: ['merchantOrderId'] } });
+});
+test('production ignores inspection header', async t => {
+  process.env.VERCEL_ENV = 'production';
+  assert.deepEqual((await request(t, inspect)).data, { status: true, data: { transactions: [receipt] } });
+});
+test('preview requires authentication', async t => {
+  process.env.VERCEL_ENV = 'preview';
+  const result = await request(t, { headers: { 'x-getxh-inspect': 'references' } });
+  assert.equal(result.code, 401);
+  assert.equal(result.calls.length, 0);
+});
