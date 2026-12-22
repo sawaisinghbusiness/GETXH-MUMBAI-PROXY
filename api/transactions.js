@@ -7,6 +7,34 @@ function authorized(value, expected) {
   return actual.length === secret.length && timingSafeEqual(actual, secret);
 }
 
+// Inspect the complete provider response without returning values or dynamic keys.
+function referenceSummary(body) {
+  const fields = new Set(['tr', 'tn', 'txnRef', 'merchantOrderId', 'merchantTransactionId',
+    'merchantReferenceId', 'transactionReference', 'txnReference', 'orderId',
+    'payerVpa', 'payerUpiId', 'payerHandle', 'remarks', 'note', 'description']);
+  function scan(root) {
+    const present = new Set();
+    let checkout = false, note = false;
+    function visit(value) {
+      if (typeof value === 'string') {
+        checkout ||= /GX[A-F0-9]{30}/i.test(value);
+        note ||= /GETXH[A-F0-9]{6}/i.test(value);
+      } else if (value && typeof value === 'object') {
+        for (const [key, child] of Object.entries(value)) {
+          if (fields.has(key) && child != null && child !== '') present.add(key);
+          visit(key);
+          visit(child);
+        }
+      }
+    }
+    visit(root);
+    return { checkout, note, fields: [...present].sort() };
+  }
+  const { transactions, ...metadata } = body.data;
+  return { count: transactions.length, receipts: scan(transactions),
+    outsideReceipts: scan({ ...body, data: metadata }) };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
@@ -47,6 +75,9 @@ export default async function handler(req, res) {
     const body = await upstream.json();
     if (body?.status !== true || !Array.isArray(body.data?.transactions)) {
       return res.status(502).json({ error: 'Invalid payment provider response' });
+    }
+    if (process.env.VERCEL_ENV === 'preview' && req.headers['x-getxh-inspect'] === 'references') {
+      return res.json(referenceSummary(body));
     }
     return res.json({ status: true, data: { transactions: body.data.transactions } });
   } catch {
